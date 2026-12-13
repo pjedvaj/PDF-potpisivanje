@@ -1,0 +1,52 @@
+# macOS sistemske datoteke
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon
+
+# Xcode korisničke postavke i radni prostor (sadrže lokalne putanje)
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+*.xccheckout
+
+# Xcode kompajlirane datoteke i privremeni podaci
+build/
+DerivedData/
+*.pbxuser
+!default.pbxuser
+*.mode1v3
+!default.mode1v3
+*.mode2v3
+!default.mode2v3
+*.perspectivev3
+!default.perspectivev3
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Swift Package Manager (SPM)
+.swiftpm/
+Packages/
+# Napomena: Ako želite da drugi koriste iste verzije paketa, uklonite '#' ispred donje linije:
+# Package.resolved
+
+# CocoaPods (ako koristite)
+Pods/
+
+# Carthage (ako koristite)
+Carthage/Build/
+
+# Fastlane (ako koristite)
+fastlane/report.xml
+fastlane/Preview.html
+fastlane/screenshots/**/*.png
+fastlane/test_output
+
+# Osjetljive konfiguracijske datoteke i tajni ključevi
+*.xcconfig
+Secrets.plist
+GoogleService-Info.plist
+
