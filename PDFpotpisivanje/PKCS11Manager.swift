@@ -56,19 +56,38 @@ final class PKCS11Session {
     private var activeSlotId: UInt = 1
     private let savedPin: String
 
+    // Putanja do ugrađenog OpenSC drivera unutar .app paketa (Resources/opensc)
+    private static var bundledOpenscDir: URL? {
+        Bundle.main.resourceURL?.appendingPathComponent("opensc")
+    }
+
+    static var bundledDriverPath: String? {
+        bundledOpenscDir?.appendingPathComponent("opensc-pkcs11.so").path
+    }
+
+    // Prvo provjerava službene drivere na sustavu, a zatim ugrađeni OpenSC
+    private static func resolveDriverPaths(_ externalPaths: [String]) -> [String] {
+        var allPaths = externalPaths
+        if let bundled = bundledDriverPath {
+            allPaths.append(bundled)
+        }
+        return allPaths
+    }
     init(driverPaths: [String], pin: String) throws {
         self.savedPin = pin
+        let resolvedPaths = Self.resolveDriverPaths(driverPaths)
 
         try Self.serialQueue.sync {
             if let existingFn = Self.sharedFnList, Self.isInitialized {
                 self.fnList = existingFn
             } else {
-                guard let validPath = driverPaths.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
-                    throw PKCS11Error.driverNotFound(driverPaths.joined(separator: "\n"))
+                guard let validPath = resolvedPaths.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
+                    throw PKCS11Error.driverNotFound(resolvedPaths.joined(separator: "\n"))
                 }
 
                 guard let handle = dlopen(validPath, RTLD_NOW | RTLD_LOCAL) else {
-                    throw PKCS11Error.driverNotFound(validPath)
+                    let err = String(cString: dlerror())
+                    throw PKCS11Error.driverNotFound("\(validPath)\n(dlopen greška: \(err))")
                 }
                 Self.sharedDylibHandle = handle
 
@@ -157,6 +176,7 @@ final class PKCS11Session {
             }
         }
     }
+
     private static func isECDSACertificate(derData: Data) -> Bool {
         guard let secCert = SecCertificateCreateWithData(nil, derData as CFData),
               let secKey = SecCertificateCopyKey(secCert),
@@ -170,28 +190,32 @@ final class PKCS11Session {
     func fetchQualifiedCertificates() throws -> [CertCandidate] {
         return try Self.serialQueue.sync {
             var certClass = CKO_CERTIFICATE
-            var template = [
-                CK_ATTRIBUTE(
-                    type: CKA_CLASS,
-                    pValue: &certClass,
-                    ulValueLen: CK_ULONG(MemoryLayout<CK_OBJECT_CLASS>.size)
-                )
-            ]
 
-            guard fnList.pointee.C_FindObjectsInit(sessionHandle, &template, 1) == CKR_OK else {
-                throw PKCS11Error.noQualifiedCertificate
-            }
+            let handles: [CK_OBJECT_HANDLE] = try withUnsafeMutableBytes(of: &certClass) { classPtr in
+                var template = [
+                    CK_ATTRIBUTE(
+                        type: CKA_CLASS,
+                        pValue: classPtr.baseAddress,
+                        ulValueLen: CK_ULONG(MemoryLayout<CK_OBJECT_CLASS>.size)
+                    )
+                ]
 
-            var handles = [CK_OBJECT_HANDLE]()
-            var found: CK_ULONG = 0
-            repeat {
-                var batch = [CK_OBJECT_HANDLE](repeating: 0, count: 16)
-                if fnList.pointee.C_FindObjects(sessionHandle, &batch, 16, &found) == CKR_OK, found > 0 {
-                    handles.append(contentsOf: batch.prefix(Int(found)))
+                guard fnList.pointee.C_FindObjectsInit(sessionHandle, &template, 1) == CKR_OK else {
+                    throw PKCS11Error.noQualifiedCertificate
                 }
-            } while found > 0
 
-            _ = fnList.pointee.C_FindObjectsFinal(sessionHandle)
+                var foundHandles = [CK_OBJECT_HANDLE]()
+                var found: CK_ULONG = 0
+                repeat {
+                    var batch = [CK_OBJECT_HANDLE](repeating: 0, count: 16)
+                    if fnList.pointee.C_FindObjects(sessionHandle, &batch, 16, &found) == CKR_OK, found > 0 {
+                        foundHandles.append(contentsOf: batch.prefix(Int(found)))
+                    }
+                } while found > 0
+
+                _ = fnList.pointee.C_FindObjectsFinal(sessionHandle)
+                return foundHandles
+            }
 
             var candidates: [CertCandidate] = []
             let df = DateFormatter()
@@ -246,90 +270,149 @@ final class PKCS11Session {
             return candidates.sorted { $0.istjece > $1.istjece }
         }
     }
-
-    static func signWithTool(
-        dataToSign: Data,
-        cert: CertCandidate,
-        driverPaths: [String],
-        pin: String,
-        isDryRun: Bool
-    ) throws -> Data {
+    func signData(dataToSign: Data, cert: CertCandidate, isDryRun: Bool) throws -> Data {
         if isDryRun {
             return Data(repeating: 0, count: cert.isEC ? 104 : 256)
         }
 
-        let digest = dataToSign.count == 32 ? dataToSign : Data(SHA256.hash(data: dataToSign))
-        let payload: Data
-        let mechanism: String
+        return try Self.serialQueue.sync {
+            // 1. Potpuni reset PKCS#11 drivera (eliminira 0x91 CKR_OPERATION_ACTIVE)
+            _ = fnList.pointee.C_Finalize(nil)
+            var initArgs = CK_C_INITIALIZE_ARGS(
+                CreateMutex: nil,
+                DestroyMutex: nil,
+                LockMutex: nil,
+                UnlockMutex: nil,
+                flags: CKF_OS_LOCKING_OK,
+                pReserved: nil
+            )
+            let initRv = withUnsafeMutablePointer(to: &initArgs) { ptr in
+                fnList.pointee.C_Initialize(ptr)
+            }
+            guard initRv == CKR_OK || initRv == 0x00000191 else {
+                throw PKCS11Error.initFailed(initRv)
+            }
 
-        if cert.isEC {
-            payload = digest
-            mechanism = "ECDSA"
-        } else {
-            let sha256Prefix = Data([
-                0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86,
-                0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
-                0x00, 0x04, 0x20
-            ])
-            payload = sha256Prefix + digest
-            mechanism = "RSA-PKCS"
+            let slot = CK_SLOT_ID(cert.slotId)
+            var newSession: CK_SESSION_HANDLE = 0
+            let openRv = fnList.pointee.C_OpenSession(slot, CKF_SERIAL_SESSION, nil, nil, &newSession)
+            guard openRv == CKR_OK else {
+                throw PKCS11Error.pkcs11Code("C_OpenSession(Sign)", openRv)
+            }
+            self.sessionHandle = newSession
+
+            var pinBytes = Array(savedPin.utf8)
+            let loginRv = pinBytes.withUnsafeMutableBufferPointer { ptr in
+                fnList.pointee.C_Login(sessionHandle, CKU_USER, ptr.baseAddress, CK_ULONG(ptr.count))
+            }
+            guard loginRv == CKR_OK || loginRv == CKR_USER_ALREADY_LOGGED_IN else {
+                throw PKCS11Error.pkcs11Code("C_Login(Sign)", loginRv)
+            }
+
+            // 2. Pronađi privatni ključ po CKA_ID (bez CKA_SIGN filtera koji ponekad blokira pretragu)
+            var keyClass = CKO_PRIVATE_KEY
+            var idBytes = Array(cert.id)
+
+            let keyHandle: CK_OBJECT_HANDLE = try withUnsafeMutableBytes(of: &keyClass) { classPtr in
+                try idBytes.withUnsafeMutableBytes { idPtr in
+                    var template = [
+                        CK_ATTRIBUTE(
+                            type: CKA_CLASS,
+                            pValue: classPtr.baseAddress,
+                            ulValueLen: CK_ULONG(MemoryLayout<CK_OBJECT_CLASS>.size)
+                        ),
+                        CK_ATTRIBUTE(
+                            type: CKA_ID,
+                            pValue: idPtr.baseAddress,
+                            ulValueLen: CK_ULONG(idPtr.count)
+                        )
+                    ]
+
+                    guard fnList.pointee.C_FindObjectsInit(sessionHandle, &template, 2) == CKR_OK else {
+                        throw PKCS11Error.pkcs11Code("C_FindObjectsInit(Key)", 0)
+                    }
+
+                    var foundKey: CK_OBJECT_HANDLE = 0
+                    var foundCount: CK_ULONG = 0
+                    let findRv = fnList.pointee.C_FindObjects(sessionHandle, &foundKey, 1, &foundCount)
+                    _ = fnList.pointee.C_FindObjectsFinal(sessionHandle)
+
+                    guard findRv == CKR_OK, foundCount > 0 else {
+                        throw PKCS11Error.pkcs11Code("Potpisni ključ nije pronađen", findRv)
+                    }
+                    return foundKey
+                }
+            }
+
+            // 3. Pripremi hash i mehanizam
+            let digest = dataToSign.count == 32 ? dataToSign : Data(SHA256.hash(data: dataToSign))
+            let payload: Data
+            var mechanismType: CK_MECHANISM_TYPE
+
+            if cert.isEC {
+                payload = digest
+                mechanismType = CK_MECHANISM_TYPE(CKM_ECDSA)
+            } else {
+                let sha256Prefix = Data([
+                    0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86,
+                    0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+                    0x00, 0x04, 0x20
+                ])
+                payload = sha256Prefix + digest
+                mechanismType = CK_MECHANISM_TYPE(CKM_RSA_PKCS)
+            }
+
+            print("DEBUG SIGN -> slot: \(cert.slotId), isEC: \(cert.isEC), keyHandle: \(keyHandle), mech: 0x\(String(mechanismType, radix: 16))")
+
+            var mechanism = CK_MECHANISM(mechanism: mechanismType, pParameter: nil, ulParameterLen: 0)
+            let signInitRv = fnList.pointee.C_SignInit(sessionHandle, &mechanism, keyHandle)
+            guard signInitRv == CKR_OK else {
+                throw PKCS11Error.pkcs11Code("C_SignInit", signInitRv)
+            }
+
+            // 4. Kontekstualni PIN za Certilia / eOI potpisni certifikat
+            _ = pinBytes.withUnsafeMutableBufferPointer { ptr in
+                fnList.pointee.C_Login(sessionHandle, CKU_CONTEXT_SPECIFIC, ptr.baseAddress, CK_ULONG(ptr.count))
+            }
+
+            var inBytes = Array(payload)
+            var sigBuf = [UInt8](repeating: 0, count: 512)
+            var sigLen: CK_ULONG = CK_ULONG(sigBuf.count)
+
+            let signRv = inBytes.withUnsafeMutableBufferPointer { inPtr in
+                sigBuf.withUnsafeMutableBufferPointer { outPtr in
+                    fnList.pointee.C_Sign(sessionHandle, inPtr.baseAddress, CK_ULONG(inPtr.count), outPtr.baseAddress, &sigLen)
+                }
+            }
+            guard signRv == CKR_OK else {
+                throw PKCS11Error.pkcs11Code("C_Sign", signRv)
+            }
+
+            let rawSig = Data(sigBuf.prefix(Int(sigLen)))
+
+            if cert.isEC {
+                return Self.encodeECDSARawToDER(rawSig)
+            }
+            return rawSig
+        }
+    }
+
+
+    private static func encodeECDSARawToDER(_ raw: Data) -> Data {
+        let half = raw.count / 2
+        guard half > 0, raw.count == half * 2 else { return raw }
+
+        func derInt(_ bytes: Data) -> Data {
+            var b = Array(bytes)
+            while b.count > 1 && b[0] == 0 { b.removeFirst() }
+            if let first = b.first, first & 0x80 != 0 { b.insert(0x00, at: 0) }
+            return Data([0x02, UInt8(b.count)] + b)
         }
 
-        let toolPaths = ["/opt/homebrew/bin/pkcs11-tool", "/usr/local/bin/pkcs11-tool"]
-        guard let toolPath = toolPaths.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
-            throw PKCS11Error.driverNotFound("pkcs11-tool nije pronađen (instaliraj: brew install opensc)")
-        }
-
-        guard let modulePath = driverPaths.first(where: { FileManager.default.fileExists(atPath: $0) }) else {
-            throw PKCS11Error.driverNotFound(driverPaths.joined(separator: "\n"))
-        }
-
-        let idHex = cert.id.map { String(format: "%02x", $0) }.joined()
-        let tempDir = FileManager.default.temporaryDirectory
-        let inFile = tempDir.appendingPathComponent(UUID().uuidString + ".in")
-        let outFile = tempDir.appendingPathComponent(UUID().uuidString + ".sig")
-
-        defer {
-            try? FileManager.default.removeItem(at: inFile)
-            try? FileManager.default.removeItem(at: outFile)
-        }
-
-        try payload.write(to: inFile)
-
-        var args = [
-            "--module", modulePath,
-            "--slot", String(cert.slotId),
-            "--login",
-            "--pin", pin,
-            "--sign",
-            "--id", idHex,
-            "--mechanism", mechanism,
-            "--input-file", inFile.path,
-            "--output-file", outFile.path
-        ]
-
-        if cert.isEC {
-            args.append(contentsOf: ["--signature-format", "openssl"])
-        }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: toolPath)
-        process.arguments = args
-
-        let errPipe = Pipe()
-        process.standardError = errPipe
-
-        try process.run()
-        process.waitUntilExit()
-
-        guard process.terminationStatus == 0,
-              let signature = try? Data(contentsOf: outFile),
-              !signature.isEmpty else {
-            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "Nepoznata greška"
-            throw PKCS11Error.pkcs11Code("pkcs11-tool: \(errText)", UInt(process.terminationStatus))
-        }
-
-        return signature
+        let rDER = derInt(raw.prefix(half))
+        let sDER = derInt(raw.suffix(half))
+        let seq = rDER + sDER
+        return Data([0x30, UInt8(seq.count)] + seq)
     }
 
     deinit {

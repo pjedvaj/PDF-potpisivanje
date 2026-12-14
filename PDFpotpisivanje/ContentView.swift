@@ -30,6 +30,7 @@ struct ContentView: View {
     @State private var useTSA: Bool = true
 
     @State private var selectedPDFURL: URL?
+    @State private var activeSession: PKCS11Session?
     @State private var certificates: [CertCandidate] = []
     @State private var selectedCert: CertCandidate?
 
@@ -73,11 +74,19 @@ struct ContentView: View {
             .onDrop(of: [.fileURL], isTargeted: $isTargeted) { providers in
                 handleDrop(providers: providers)
             }
+
             Form {
                 Picker("Uređaj:", selection: $selectedDriver) {
                     ForEach(CardDriverType.allCases) { driver in
                         Text(driver.rawValue).tag(driver)
                     }
+                }
+                .onChange(of: selectedDriver) { _ in
+                    activeSession = nil
+                    certificates = []
+                    selectedCert = nil
+                    statusMessage = "Odabran uređaj: \(selectedDriver.rawValue)"
+                    isErrorStatus = false
                 }
 
                 HStack {
@@ -124,7 +133,6 @@ struct ContentView: View {
         .padding(20)
         .frame(width: 560, height: 480)
     }
-
     private func pickPDFFile() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.pdf]
@@ -161,15 +169,19 @@ struct ContentView: View {
         do {
             let driverPaths = selectedDriver.dylibPaths
             let currentPin = pin
-            let loaded = try await Task.detached(priority: .userInitiated) {
-                let s = try PKCS11Session(driverPaths: driverPaths, pin: currentPin)
-                return try s.fetchQualifiedCertificates()
+
+            let result = try await Task.detached(priority: .userInitiated) {
+                let session = try PKCS11Session(driverPaths: driverPaths, pin: currentPin)
+                let certs = try session.fetchQualifiedCertificates()
+                return (session, certs)
             }.value
 
-            self.certificates = loaded
-            self.selectedCert = loaded.first
-            self.statusMessage = "Pronađeno certifikata: \(loaded.count)"
+            self.activeSession = result.0
+            self.certificates = result.1
+            self.selectedCert = result.1.first
+            self.statusMessage = "Pronađeno certifikata: \(result.1.count)"
         } catch {
+            self.activeSession = nil
             self.isErrorStatus = true
             self.statusMessage = error.localizedDescription
         }
@@ -211,8 +223,10 @@ struct ContentView: View {
             let currentPin = pin
             let tsaURLString = activeTSA?.url
             let addStampFlag = addVisualStamp
+            let existingSession = activeSession
 
-            try await Task.detached(priority: .userInitiated) {
+            let updatedSession = try await Task.detached(priority: .userInitiated) {
+                let session = try existingSession ?? PKCS11Session(driverPaths: driverPaths, pin: currentPin)
                 var usedTSA: NSString? = nil
 
                 try PAdESSignerBridge.signPDF(
@@ -225,11 +239,9 @@ struct ContentView: View {
                     usedTSAOut: &usedTSA
                 ) { dataToSign, isDryRun, errorPtr in
                     do {
-                        return try PKCS11Session.signWithTool(
+                        return try session.signData(
                             dataToSign: dataToSign,
                             cert: cert,
-                            driverPaths: driverPaths,
-                            pin: currentPin,
                             isDryRun: isDryRun
                         )
                     } catch {
@@ -237,8 +249,11 @@ struct ContentView: View {
                         return nil
                     }
                 }
+
+                return session
             }.value
 
+            self.activeSession = updatedSession
             statusMessage = "Uspješno potpisano i spremljeno!"
             NSWorkspace.shared.activateFileViewerSelecting([outputURL])
         } catch {

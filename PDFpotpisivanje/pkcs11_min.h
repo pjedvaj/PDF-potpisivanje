@@ -166,6 +166,7 @@ typedef struct CK_FUNCTION_LIST {
     void* C_Digest;
     void* C_DigestUpdate;
     void* C_DigestFinal;
+    void* C_DigestKey;
     CK_C_SignInit C_SignInit;
     CK_C_Sign C_Sign;
 } CK_FUNCTION_LIST;
