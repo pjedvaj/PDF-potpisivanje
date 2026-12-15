@@ -1,7 +1,7 @@
 # PDF-potpisivanje
 macOS aplikacija za PDF potpisivanje
 
-Uz pomoć AI sam razvio aplikaciju za potpisivanje koja koriste postojeće instalacije Certilia i SafeNet middleware. Ovu nativnu aplikaciju za macOS još uvijek razvijam i testiram (zasad uspješno samo na hrvatskoj eOI i FINA USB)Uskoro. Xcode projekt je zasad samo postavljen za kompiliranje aplikacije za macOS 27.
+Uz pomoć AI sam razvio aplikaciju za potpisivanje koja koriste postojeće instalacije Certilia i SafeNet middleware. Ovu nativnu aplikaciju za macOS još uvijek razvijam i testiram (zasad uspješno samo na hrvatskoj eOI i FINA USB). Xcode projekt je zasad samo postavljen za kompiliranje aplikacije za macOS 27.
 
 <img width="672" height="624" alt="macOS GUI" src="https://github.com/user-attachments/assets/647d36bd-a463-4db2-acd4-01a47276633d" />
 
